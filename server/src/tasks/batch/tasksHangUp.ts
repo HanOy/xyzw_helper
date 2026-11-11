@@ -1,4 +1,5 @@
 import { BatchContext } from './context.js';
+import { preloadStudyQuestions, findStudyAnswer } from './studyQuestions.js';
 
 /**
  * 挂机、答题、签到类任务（单账号版）
@@ -42,60 +43,65 @@ export function createTasksHangUp(ctx: BatchContext) {
     }
   };
 
-  // 后端无答题题库/事件推送，preload 设为空操作（保持结构一致）
-  const preloadQuestions = async (): Promise<void> => {};
-
   const batchStudy = async (): Promise<void> => {
     if (ctx.shouldStop) return;
     try {
-      ctx.log('info', `正在加载题库...`);
-      await preloadQuestions();
+      const questionCount = preloadStudyQuestions();
+      if (questionCount === 0) {
+        ctx.log('error', `题库加载失败: 未找到 answer.json (检查 XYZW_STATIC_DIR 或 public 目录)`);
+        throw new Error('题库为空');
+      }
+      ctx.log('info', `题库加载完成, 共 ${questionCount} 题`);
 
       ctx.log('info', `=== 开始答题: ${ctx.tokenId} ===`);
 
-      // 后端没有前端那样的 gameData.studyStatus 实时事件更新，这里用本地对象维持结构，
-      // 等待逻辑与前端一致（最多 90 秒）。
-      let studyStatus = {
-        isAnswering: false,
-        questionCount: 0,
-        answeredCount: 0,
-        status: "",
-        timestamp: null as number | null,
-      };
-
-      await ctx.send("study_startgame", {}, 5000);
-
-      let maxWait = 90;
-      let completed = false;
-      let lastStatus = "";
-
-      while (maxWait > 0 && !ctx.shouldStop) {
-        const status = studyStatus;
-        if (status.status !== lastStatus) {
-          lastStatus = status.status;
-          if (status.status === "answering") {
-            ctx.log('info', `${ctx.tokenId} 开始答题...`);
-          } else if (status.status === "claiming_rewards") {
-            ctx.log('info', `${ctx.tokenId} 领取奖励...`);
-          }
-        }
-        if (status.status === "completed") {
-          completed = true;
-          break;
-        }
-        await ctx.sleep(1000);
-        maxWait--;
+      // 点火: 服务器下发题目 (响应 studyresp 含 questionList 与 study.id)
+      const startResp: any = await ctx.send("study_startgame", {}, 15000);
+      const questionList: any[] = startResp?.questionList;
+      const studyId = startResp?.role?.study?.id;
+      if (!Array.isArray(questionList) || questionList.length === 0 || studyId === undefined) {
+        ctx.log('error', `未收到题目列表 (可能本周已答完)`);
+        throw new Error('题目列表为空');
       }
+      ctx.log('info', `收到 ${questionList.length} 道题目, 开始作答...`);
 
-      if (completed) {
-        ctx.log('success', `=== ${ctx.tokenId} 答题完成 ===`);
-      } else {
+      // 逐题作答: 题库命中按题库, 未命中兜底答 1; 每题间隔 300ms
+      let answered = 0;
+      let fallback = 0;
+      for (let i = 0; i < questionList.length; i++) {
         if (ctx.shouldStop) {
-          ctx.log('warn', `${ctx.tokenId} 已停止`);
-        } else {
-          ctx.log('error', `${ctx.tokenId} 答题超时或未开始`);
+          ctx.log('warn', `${ctx.tokenId} 答题已停止 (${answered}/${questionList.length})`);
+          return;
         }
+        const q = questionList[i] ?? {};
+        const questionText = String(q.question ?? '');
+        const questionId = q.id;
+        const answer = findStudyAnswer(questionText);
+        if (answer === null) fallback++;
+        const option = answer ?? 1;
+        try {
+          await ctx.send(
+            "study_answer",
+            { id: studyId, option: [option], questionId: [questionId] },
+            8000,
+          );
+        } catch (e) {
+          ctx.log('warn', `第 ${i + 1} 题作答失败: ${(e as Error).message || "未知错误"}, 继续`);
+        }
+        answered++;
+        await ctx.sleep(300);
       }
+      ctx.log('info', `答题完毕: ${answered} 题, 题库命中 ${answered - fallback}, 兜底 ${fallback}`);
+
+      // 领取奖励档位 1~10
+      await ctx.sleep(1500);
+      for (let rewardId = 1; rewardId <= 10; rewardId++) {
+        if (ctx.shouldStop) break;
+        await ctx.sendNoAck("study_claimreward", { rewardId });
+        await ctx.sleep(200);
+      }
+      ctx.sendNoAck("role_getroleinfo", {});
+      ctx.log('success', `=== ${ctx.tokenId} 答题完成 ===`);
     } catch (error) {
       ctx.log('error', `答题失败: ${(error as Error).message || "未知错误"}`);
       throw error;
