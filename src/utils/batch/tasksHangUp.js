@@ -222,8 +222,8 @@ export function createTasksHangUp(deps) {
 
         await ensureConnection(tokenId);
 
-        // Reset local study status
-        tokenStore.gameData.studyStatus = {
+        // Reset local study status (必须按 token 分桶, gameData 是选中账号切片, 多账号批量时对不上)
+        tokenStore.ensureGameData(tokenId).studyStatus = {
           isAnswering: false,
           questionCount: 0,
           answeredCount: 0,
@@ -245,7 +245,7 @@ export function createTasksHangUp(deps) {
         let lastStatus = "";
 
         while (maxWait > 0 && !shouldStop.value) {
-          const status = tokenStore.gameData.studyStatus;
+          const status = tokenStore.ensureGameData(tokenId).studyStatus;
 
           if (status.status !== lastStatus) {
             lastStatus = status.status;

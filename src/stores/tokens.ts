@@ -683,12 +683,17 @@ export const useTokensStore = defineStore('tokens', () => {
       }
       await new Promise((r) => setTimeout(r, 1500));
       if (gd.studyStatus) (gd.studyStatus as Record<string, unknown>).status = 'claiming_rewards';
-      for (let rewardId = 1; rewardId <= 10; rewardId++) {
-        await sendMessage(tokenId, 'study_claimreward', { rewardId });
-        await new Promise((r) => setTimeout(r, 200));
+      // 领奖跑两轮: 首轮可能因服务端结算延迟漏领, 第二轮补领 (已领档位服务器会拒绝, fire-and-forget 无副作用)
+      for (let round = 0; round < 2; round++) {
+        for (let rewardId = 1; rewardId <= 10; rewardId++) {
+          await sendMessage(tokenId, 'study_claimreward', { rewardId });
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        if (round === 0) await new Promise((r) => setTimeout(r, 1000));
       }
       if (gd.studyStatus) (gd.studyStatus as Record<string, unknown>).status = 'completed';
-      await new Promise((r) => setTimeout(r, 1000));
+      // completed 状态保持 6s: batchStudy 以 1s 间隔轮询, 1s 窗口几乎必然错过导致误报超时
+      await new Promise((r) => setTimeout(r, 6000));
       gd.studyStatus = { isAnswering: false, questionCount: 0, answeredCount: 0, status: '', timestamp: null };
       sendMessage(tokenId, 'role_getroleinfo', {});
     } catch {
@@ -746,6 +751,8 @@ export const useTokensStore = defineStore('tokens', () => {
     loading,
     connectionStatus,
     gameData,
+    /** 按 token 分桶读写游戏数据 (批量任务多账号并发必须用这个, 严禁读写 gameData 切片) */
+    ensureGameData,
     logs,
     wsConnections,
     battleVersion,
