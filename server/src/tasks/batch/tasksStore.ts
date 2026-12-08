@@ -100,26 +100,30 @@ export function createTasksStore(ctx: BatchContext) {
     }
   };
 
-  // 金鱼竿(黄金鱼竿) itemId; 1011=普通鱼竿
-  const ROD_ITEM_ID = 1012;
-  // 黑市槽位配置 (来自游戏客户端 GoodsConf 表, config_ap.json, 2026-09-15 提取):
-  // goodsId 1~16 固定槽位, goodsId=12 即金鱼竿 (itemId 1012, 一轮 5 根, 基础价 2500, 每日限购 1)。
-  // 服务端响应只有 buy_quantity/discount, 道具身份靠这张静态表。
-  const ROD_GOODS_IDS: Array<number | string> = [12];
-  // GoodsConf: 黑市一份金鱼竿 (goodsId=12) 含 5 根
-  const RODS_PER_BUY = 5;
+  // 黑市目标商品槽位配置 (来自游戏客户端 GoodsConf 表, config_ap.json, 2026-09-15 提取):
+  // goodsId 1~16 固定槽位, 服务端响应只有 buy_quantity/discount, 道具身份靠这张静态表。
+  //   12 = 金鱼竿 (itemId 1012, 一份 5 根, 基础价 2500, 每日限购 1)
+  //   14 = 白玉   (itemId 1022, 一份 800 个, 基础价 1600, 每日限购 1)
+  //   15 = 彩玉   (itemId 1023, 一份 1 个, 基础价 500, 每日限购 1)
+  // (itemId 身份确认: genieLevelConf bossReward 同关发 1022×1000~3000 与 1023×2~10,
+  //  数量级对应海量消耗品白玉 / 稀有彩玉; 2026-12-08 提取)
+  const TARGET_GOODS: Record<string | number, { name: string; per: number; unit: string }> = {
+    12: { name: '金鱼竿', per: 5, unit: '根' },
+    14: { name: '白玉', per: 800, unit: '个' },
+    15: { name: '彩玉', per: 1, unit: '个' },
+  };
   // 防死循环保险: 黑市刷新次数用尽前理论轮次很小
   const MAX_ROD_ROUNDS = 60;
 
   /**
-   * 一键采购金鱼竿: 买光当前黑市的金鱼竿 → 刷新黑市 → 继续买, 直到刷新次数用尽。
-   * store_goodslist 响应结构无历史样本, 做多形态防御解析; 解析失败时把原始响应
-   * 截断打进日志, 便于按真实结构修正字段名。
+   * 一键采购金鱼竿+白玉+彩玉: 买光当前黑市的三个目标商品 → 刷新黑市 → 继续买,
+   * 直到刷新次数用尽。store_goodslist 响应结构无历史样本, 做多形态防御解析;
+   * 解析失败时把原始响应截断打进日志, 便于按真实结构修正字段名。
    */
   const store_purchase_gold_rod = async (): Promise<void> => {
     if (ctx.shouldStop) return;
     try {
-      ctx.log('info', `=== 开始一键采购金鱼竿: ${ctx.tokenId} ===`);
+      ctx.log('info', `=== 开始一键采购(金鱼竿+白玉+彩玉): ${ctx.tokenId} ===`);
 
       const extractGoods = (resp: any): any[] => {
         if (!resp || typeof resp !== 'object') return [];
@@ -136,13 +140,14 @@ export function createTasksStore(ctx: BatchContext) {
         }
         return [];
       };
-      const isRod = (g: any): boolean =>
+      const isTarget = (g: any): boolean =>
         [g?.itemId, g?.item_id, g?.item?.id, g?.item?.itemId, g?.goods?.itemId, g?.goods?.id]
-          .includes(ROD_ITEM_ID) || ROD_GOODS_IDS.includes(getGoodsId(g));
+          .some((id) => id != null && TARGET_GOODS[id] != null) ||
+        TARGET_GOODS[getGoodsId(g)] != null;
       const getGoodsId = (g: any) => g?.goodsId ?? g?.id;
       // 实测 (2026-09-14): goodslist 响应只有 goodsList 记录 + refresh, 没有 itemId 字段。
       // refresh = 今日已刷新次数 (用户确认, 非剩余); 道具身份由客户端按 goodsId
-      // 查本地配置得出 → 槽位映射固定, 用 ROD_GOODS_IDS 兜底识别。
+      // 查本地配置得出 → 槽位映射固定, 用 TARGET_GOODS 兜底识别。
       const getRefreshUsed = (resp: any): number | undefined => {
         const v = resp?.refresh ?? resp?.data?.refresh ?? resp?.store?.refresh;
         return typeof v === 'number' ? v : undefined;
@@ -164,7 +169,9 @@ export function createTasksStore(ctx: BatchContext) {
         }
       };
 
-      let bought = 0;
+      // 按道具分桶统计
+      const boughtCount: Record<string, number> = {};
+      let boughtTotal = 0;
       let rounds = 0;
 
       while (!ctx.shouldStop && rounds < MAX_ROD_ROUNDS) {
@@ -178,37 +185,43 @@ export function createTasksStore(ctx: BatchContext) {
           break;
         }
 
-        const rods = goods.filter(isRod);
+        const targets = goods.filter(isTarget);
         const refreshUsed = getRefreshUsed(listResp);
+        const targetNames = targets
+          .map((g) => TARGET_GOODS[getGoodsId(g)]?.name)
+          .filter(Boolean)
+          .join('+');
         ctx.log(
           'info',
-          `${ctx.tokenId} 第 ${rounds} 轮: 黑市 ${goods.length} 件商品, 其中金鱼竿 ${rods.length} 件` +
+          `${ctx.tokenId} 第 ${rounds} 轮: 黑市 ${goods.length} 件商品, 目标商品 ${targets.length} 件` +
+            (targetNames ? ` [${targetNames}]` : '') +
             (refreshUsed !== undefined ? `, 今日已刷新 ${refreshUsed} 次` : ''),
         );
-        if (!rods.length) {
-          // goodsId→道具 是客户端本地配置映射, 识别不到说明 ROD_GOODS_IDS 还没填对
-          ctx.log('warn', `${ctx.tokenId} 黑市槽位中未识别到金鱼竿, 请确认 ROD_GOODS_IDS 配置 (槽位号见游戏黑市)`);
+        if (!targets.length) {
+          // goodsId→道具 是客户端本地配置映射, 识别不到说明 TARGET_GOODS 还没填对
+          ctx.log('warn', `${ctx.tokenId} 黑市槽位中未识别到目标商品(金鱼竿/白玉/彩玉), 请确认 TARGET_GOODS 配置 (槽位号见游戏黑市)`);
           break;
         }
 
         let goldRunOut = false;
-        for (const g of rods) {
+        for (const g of targets) {
           if (ctx.shouldStop) break;
           // 买指定商品必须用 store_buy; store_purchase 是"一键采购"(空参数, goodsId
           // 被忽略) — 之前误用导致返回成功但实际没买金鱼竿 (2026-09-16 游戏源码确认)
           const res: any = await safeSend('store_buy', { goodsId: getGoodsId(g) }, 8000);
           await ctx.sleep((ctx.delayConfig as any).action);
+          const conf = TARGET_GOODS[getGoodsId(g)];
           if (res?.error) {
-            ctx.log('warn', `${ctx.tokenId} 购买金鱼竿失败: ${res.error}`);
+            ctx.log('warn', `${ctx.tokenId} 购买${conf?.name ?? '目标商品'}失败: ${res.error}`);
             // 金砖花光/限购后继续刷新也只是空转, 直接收尾
             if (/金砖|不足|限购|1300030/.test(String(res.error))) {
               goldRunOut = true;
               break;
             }
           } else {
-            // GoodsConf: goodsId=12 一份 = 5 根金鱼竿
-            bought += RODS_PER_BUY;
-            ctx.log('info', `${ctx.tokenId} 已购买金鱼竿 x${RODS_PER_BUY}, 累计 ${bought} 根`);
+            boughtCount[conf?.name ?? '未知'] = (boughtCount[conf?.name ?? '未知'] ?? 0) + conf.per;
+            boughtTotal += conf.per;
+            ctx.log('info', `${ctx.tokenId} 已购买${conf?.name ?? '目标商品'} x${conf.per}, 累计 ${boughtCount[conf?.name ?? '未知']} ${conf.unit}`);
           }
         }
         if (goldRunOut || ctx.shouldStop) break;
@@ -228,9 +241,15 @@ export function createTasksStore(ctx: BatchContext) {
         ctx.log('info', `${ctx.tokenId} 黑市已刷新 (第 ${rounds} 轮)`);
       }
 
-      ctx.log('success', `${ctx.tokenId} === 一键采购金鱼竿完成: 共购买 ${bought} 根, ${rounds} 轮 ===`);
+      const boughtSummary = Object.entries(boughtCount)
+        .map(([name, n]) => `${name} x${n}`)
+        .join(', ');
+      ctx.log(
+        'success',
+        `${ctx.tokenId} === 一键采购完成: 共购买 ${boughtTotal} 件 (${boughtSummary || '无'}), ${rounds} 轮 ===`,
+      );
     } catch (error) {
-      ctx.log('error', `${ctx.tokenId} 一键采购金鱼竿出错: ${(error as Error).message}`);
+      ctx.log('error', `${ctx.tokenId} 一键采购出错: ${(error as Error).message}`);
       throw error;
     }
   };

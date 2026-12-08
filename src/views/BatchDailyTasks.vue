@@ -352,7 +352,7 @@
                   @click="store_purchase_gold_rod"
                   :disabled="isRunning || selectedTokens.length === 0"
                 >
-                  一键采购金鱼竿
+                  一键采购金鱼竿+白玉+彩玉
                 </n-button>
                 <n-button
                   size="small"
